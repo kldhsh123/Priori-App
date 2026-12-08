@@ -1,0 +1,197 @@
+name: Build Mobile Release (Android APK & iOS IPA)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to build & attach (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+      attach_to_release:
+        description: "Upload built APK & IPA to the matching GitHub Release"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: build-mobile-release-${{ github.event.release.tag_name || inputs.version || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Priori-App
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+          cache: "gradle"
+
+      - name: Install dependencies & verify TypeScript / Locales
+        run: |
+          npm install
+          npm run check:locales
+          npm run typecheck
+
+      - name: Generate native Android project (Expo Prebuild)
+        env:
+          CI: "1"
+        run: |
+          npx expo prebuild --platform android --clean
+
+      - name: Compile Release Android APK
+        env:
+          NODE_ENV: "production"
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Sign & Package Android APK
+        id: package_android
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ "${{ github.event_name }}" == "release" ]]; then
+            VERSION="${{ github.event.release.tag_name }}"
+          else
+            VERSION="${{ inputs.version || 'v0.1.0' }}"
+          fi
+          RAW_APK="android/app/build/outputs/apk/release/app-release.apk"
+          APK_NAME="Priori-${VERSION}-android.apk"
+
+          if [[ -n "${KS_B64}" && -n "${KS_PASS}" && -n "${KEY_ALIAS}" ]]; then
+            echo "Signing APK with custom release keystore from GitHub Secrets..."
+            echo "${KS_B64}" | base64 --decode > /tmp/priori-release.keystore
+            if [[ -z "${KEY_PASS}" ]]; then
+              export KEY_PASS="${KS_PASS}"
+            fi
+            APKSIGNER=$(ls -1 "${ANDROID_HOME}"/build-tools/*/apksigner | sort -V | tail -n 1)
+            "${APKSIGNER}" sign \
+              --ks /tmp/priori-release.keystore \
+              --ks-pass env:KS_PASS \
+              --ks-key-alias "${KEY_ALIAS}" \
+              --key-pass env:KEY_PASS \
+              --out "${APK_NAME}" \
+              "${RAW_APK}"
+            rm -f /tmp/priori-release.keystore
+          else
+            echo "Using default Gradle-signed release APK (configure ANDROID_KEYSTORE_BASE64 secret for custom persistent signing)."
+            cp "${RAW_APK}" "${APK_NAME}"
+          fi
+
+          ls -lh "${APK_NAME}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package_android.outputs.apk_name }}
+          path: ${{ steps.package_android.outputs.apk_name }}
+          retention-days: 30
+
+      - name: Attach Android APK to GitHub Release
+        if: github.event_name == 'release' || inputs.attach_to_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.package_android.outputs.version }}
+          files: ${{ steps.package_android.outputs.apk_name }}
+
+  build-ios:
+    name: Build iOS Release IPA (macOS Xcode)
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Priori-App
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies & verify TypeScript / Locales
+        run: |
+          npm install
+          npm run check:locales
+          npm run typecheck
+
+      - name: Generate native iOS project (Expo Prebuild)
+        env:
+          CI: "1"
+        run: |
+          npx expo prebuild --platform ios --clean --no-install
+          cd ios
+          pod install --repo-update
+
+      - name: Build Release iOS App Bundle (Unsigned for AltStore / SideStore / Sideloadly)
+        run: |
+          WORKSPACE_PATH=$(ls -d ios/*.xcworkspace | head -n 1)
+          SCHEME_NAME=$(basename "$WORKSPACE_PATH" .xcworkspace)
+          xcodebuild \
+            -workspace "$WORKSPACE_PATH" \
+            -scheme "$SCHEME_NAME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            clean build
+
+      - name: Package Payload into IPA
+        id: package_ios
+        run: |
+          if [[ "${{ github.event_name }}" == "release" ]]; then
+            VERSION="${{ github.event.release.tag_name }}"
+          else
+            VERSION="${{ inputs.version || 'v0.1.0' }}"
+          fi
+          APP_BUNDLE=$(find ios/build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          mkdir -p dist/Payload
+          cp -R "$APP_BUNDLE" dist/Payload/
+          IPA_NAME="Priori-${VERSION}-ios.ipa"
+          (cd dist && zip -qry "../${IPA_NAME}" Payload)
+          ls -lh "${IPA_NAME}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload iOS IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package_ios.outputs.ipa_name }}
+          path: ${{ steps.package_ios.outputs.ipa_name }}
+          retention-days: 30
+
+      - name: Attach IPA to GitHub Release
+        if: github.event_name == 'release' || inputs.attach_to_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.package_ios.outputs.version }}
+          files: ${{ steps.package_ios.outputs.ipa_name }}
