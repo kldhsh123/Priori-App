@@ -15,3 +15,4 @@ release/
 *.orig.*
 .env
 .env.local
+.idea/
